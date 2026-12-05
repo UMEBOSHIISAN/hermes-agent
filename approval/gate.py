@@ -1089,11 +1089,17 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
 
     smart_denied = False
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
+    # One validated snapshot of the transport section for this decision: the
+    # jurisdiction judgment below and the transport dispatch further down
+    # read the same parse, so a malformed section cannot be "unset" for one
+    # and "set" for the other.
+    transport_snapshot = approval_context._get_transport_snapshot() if spec.transport else None
     if smart and not manual_only:
         result, smart_denied = _smart_gate(
             spec, command, description, pattern_key, pattern_keys, session_key,
             human_present=is_cli or is_gateway or is_ask,
-            escalate_approvals=spec.transport and approval_context._transport_has_jurisdiction(pattern_keys),
+            escalate_approvals=spec.transport and approval_context._transport_has_jurisdiction(
+                pattern_keys, transport_snapshot),
         )
         if result is not None:
             return result
@@ -1138,6 +1144,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
             surface=approval_context.gateway_approval_surface() if (is_gateway or is_ask) else "cli",
+            _snapshot=transport_snapshot,
         )
         choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
         if denied is not None:

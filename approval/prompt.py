@@ -198,13 +198,19 @@ def _attempt(name: str, choice, failure, fallback) -> dict:
 
 def _present_with_selected_transport(*, command: str, description: str, pattern_key: str,
                                      pattern_keys: list[str], session_key: str, surface: str,
-                                     allow_session: bool, allow_permanent: bool) -> dict:
+                                     allow_session: bool, allow_permanent: bool,
+                                     _snapshot=None) -> dict:
     """Present through an explicitly selected plugin transport, if any. A selected
     transport replaces every built-in prompt surface; detection, allowed scopes,
     persistence, timeout, and final authorization stay host-owned. A failed
     transport reaches a built-in surface only under the explicit
-    ``transport_fallback: builtin`` opt-in."""
-    name, fallback = _ctx._get_approval_transport_config()
+    ``transport_fallback: builtin`` opt-in. ``_snapshot`` is the gate's one
+    validated parse of the transport section, when it has one: the dispatch
+    then reads the same values the jurisdiction judgment was made from."""
+    if _snapshot is not None:
+        name, fallback = _snapshot.selected, _snapshot.fallback
+    else:
+        name, fallback = _ctx._get_approval_transport_config()
     if name == "builtin":
         return {"selected": False}
 
@@ -226,7 +232,15 @@ def _present_with_selected_transport(*, command: str, description: str, pattern_
         # (security.approval.transport_timeout): an external authority answers
         # on human timescales, and lengthening approvals.timeout would stretch
         # every interactive prompt too. Unset = approvals.timeout, as stock.
-        timeout_seconds = _ctx._get_transport_timeout() or _ctx._get_approval_timeout()
+        transport_timeout = _snapshot.timeout if _snapshot is not None else _ctx._get_transport_timeout()
+        timeout_seconds = transport_timeout or _ctx._get_approval_timeout()
+        # Under transport jurisdiction the external authority's answer is
+        # for THIS operation only: a session/always choice would be
+        # persisted host-side and reused later with the authority out of
+        # the loop, so those choices are not offered on a covered class.
+        if _ctx._transport_has_jurisdiction(pattern_keys, _snapshot):
+            allow_session = False
+            allow_permanent = False
         request = ApprovalRequest.create(
             command=redact_approval_display(command, force=True),
             description=redact_approval_display(description, force=True), pattern_key=pattern_key,
@@ -256,9 +270,16 @@ def _present_with_selected_transport(*, command: str, description: str, pattern_
     # Attribute the decider: without decided_by, an externally-decided approval is
     # indistinguishable from a local one in observer records. The authority-side
     # identity itself travels in the transport's own protocol/audit trail; the
-    # host records only which transport answered (or failed) for this request.
+    # host records only which transport answered. decided_by names a decider,
+    # so it is attached only when the transport actually produced a decision;
+    # a failure is recorded under transport_failure instead, keeping "the
+    # authority answered" and "the transport failed" distinct for observers.
+    if result.failure is None:
+        attribution = {"decided_by": f"transport:{name}"}
+    else:
+        attribution = {"transport_failure": result.failure}
     _ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=human.outcome,
-                             decided_by=f"transport:{name}")
+                             **attribution)
     return _attempt(name, result.choice, result.failure, fallback)
 
 
