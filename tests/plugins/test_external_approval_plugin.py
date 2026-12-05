@@ -28,6 +28,7 @@ class _ServiceState:
         self.posts = []
         self.authorizations = []
         self.get_counts = {}
+        self.redirect_hits = 0
 
 
 def _make_handler(state):
@@ -43,7 +44,17 @@ def _make_handler(state):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_empty(self, code):
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
+            if self.path == "/redirect-target":
+                state.redirect_hits += 1
+                state.authorizations.append(self.headers.get("Authorization"))
+                self._send_empty(200)
+                return
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
             state.authorizations.append(self.headers.get("Authorization"))
@@ -52,13 +63,34 @@ def _make_handler(state):
             except Exception:
                 body = {}
             state.posts.append(body)
-            self._send_json(202, {
-                "request_id": body.get("request_id"),
-                "request_digest": body.get("request_digest"),
-                "status": "pending",
-            })
+            mode = state.mode
+            if mode == "immediate":
+                self._send_json(200, {
+                    "request_id": body.get("request_id"),
+                    "request_digest": body.get("request_digest"),
+                    "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                })
+            elif mode == "empty_202":
+                self._send_empty(202)
+            elif mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "/redirect-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json(202, {
+                    "request_id": body.get("request_id"),
+                    "request_digest": body.get("request_digest"),
+                    "status": "pending",
+                })
 
         def do_GET(self):
+            if self.path == "/redirect-target":
+                state.redirect_hits += 1
+                state.authorizations.append(self.headers.get("Authorization"))
+                self._send_empty(200)
+                return
             request_id = self.path.rsplit("/", 1)[-1]
             count = state.get_counts.get(request_id, 0) + 1
             state.get_counts[request_id] = count
@@ -74,6 +106,15 @@ def _make_handler(state):
                 mode == "pending_then_approve" and count < 3
             ):
                 self._send_json(200, {**base, "status": "pending"})
+            elif mode == "pending_unbound":
+                # A pending response that does not echo the digest is not
+                # bound to this request: the transport must refuse it.
+                self._send_json(200, {"request_id": request_id, "status": "pending"})
+            elif mode == "oversize":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority", "pad": "x" * 70000,
+                })
             elif mode == "expired":
                 self._send_json(200, {**base, "status": "expired"})
             elif mode == "wrong_digest":
@@ -163,7 +204,21 @@ def _request(**overrides):
 
 
 def _settings(endpoint):
-    return {"endpoint": endpoint, "poll_interval_seconds": 0.05}
+    # The fixture service is a loopback authority: tokenless operation with
+    # the explicit opt-in the transport requires for it.
+    return {
+        "endpoint": endpoint,
+        "poll_interval_seconds": 0.05,
+        "allow_unauthenticated": True,
+    }
+
+
+def _token_settings(endpoint):
+    return {
+        "endpoint": endpoint,
+        "poll_interval_seconds": 0.05,
+        "token_env": "EXTERNAL_APPROVAL_TOKEN",
+    }
 
 
 def test_transport_registers_through_real_discovery(service, plugin_home):
@@ -182,7 +237,7 @@ def test_plugin_not_enabled_registers_nothing(service, plugin_home):
 def test_service_approve_approves_and_binds_identity(service, plugin_home, monkeypatch):
     state, endpoint = service
     monkeypatch.setenv("EXTERNAL_APPROVAL_TOKEN", "test-token")
-    registered = _load_transport(plugin_home, _settings(endpoint))
+    registered = _load_transport(plugin_home, _token_settings(endpoint))
     request = _request()
     result = invoke_approval_transport(registered.present, request, timeout_seconds=5)
 
@@ -293,6 +348,123 @@ def test_deadline_without_decision_fails_closed(service, plugin_home):
 def test_missing_endpoint_fails_closed(plugin_home):
     registered = _load_transport(plugin_home, {})
     assert registered is not None  # registration itself is inert without config
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+
+
+def test_immediate_decision_on_create_needs_no_poll(service, plugin_home):
+    state, endpoint = service
+    state.mode = "immediate"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts == {}
+
+
+def test_empty_202_body_means_pending_then_poll_decides(service, plugin_home):
+    state, endpoint = service
+    state.mode = "empty_202"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts  # the decision came from polling
+
+
+def test_redirect_is_refused_and_token_never_forwarded(service, plugin_home, monkeypatch):
+    state, endpoint = service
+    state.mode = "redirect"
+    monkeypatch.setenv("EXTERNAL_APPROVAL_TOKEN", "test-token")
+    registered = _load_transport(plugin_home, _token_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+    assert state.redirect_hits == 0  # the redirect target was never contacted
+
+
+def test_unbound_pending_response_is_rejected(service, plugin_home):
+    state, endpoint = service
+    state.mode = "pending_unbound"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+
+
+def test_oversize_response_is_rejected(service, plugin_home):
+    state, endpoint = service
+    state.mode = "oversize"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+
+
+def test_unscoped_configured_token_fails_explicitly(service, plugin_home):
+    """token_env is configured but no secret scope is bound (the multiplexed
+    gateway's worker context): the transport must fail, not fall back to an
+    unauthenticated call."""
+    from agent.secret_scope import set_multiplex_active
+
+    state, endpoint = service
+    registered = _load_transport(plugin_home, _token_settings(endpoint))
+    set_multiplex_active(True)
+    try:
+        result = invoke_approval_transport(
+            registered.present, _request(), timeout_seconds=5
+        )
+    finally:
+        set_multiplex_active(False)
+    assert result.choice == "deny"
+    assert result.failure == "error"
+    assert state.posts == []  # the service was never called
+
+
+def test_configured_token_missing_fails_before_any_call(service, plugin_home, monkeypatch):
+    state, endpoint = service
+    monkeypatch.delenv("EXTERNAL_APPROVAL_TOKEN", raising=False)
+    registered = _load_transport(plugin_home, _token_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+    assert state.posts == []
+
+
+def test_tokenless_requires_explicit_opt_in(service, plugin_home):
+    state, endpoint = service
+    settings = {"endpoint": endpoint, "poll_interval_seconds": 0.05}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure == "error"
+    assert state.posts == []
+
+
+def test_tokenless_non_loopback_endpoint_is_refused(plugin_home):
+    settings = {
+        "endpoint": "https://203.0.113.10",
+        "poll_interval_seconds": 0.05,
+        "allow_unauthenticated": True,
+    }
+    registered = _load_transport(plugin_home, settings)
     result = invoke_approval_transport(
         registered.present, _request(), timeout_seconds=5
     )
