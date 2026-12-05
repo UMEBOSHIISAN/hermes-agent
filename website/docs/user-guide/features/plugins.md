@@ -360,7 +360,7 @@ plugins:
     external-approval:
       settings:
         endpoint: "https://approvals.example.invalid"  # https; http only on loopback
-        token_env: EXTERNAL_APPROVAL_TOKEN              # bearer token lives in .env / secret scope
+        token_env: EXTERNAL_APPROVAL_TOKEN              # secret holding the bearer token (explicit; no default)
 
 security:
   approval:
@@ -369,6 +369,17 @@ security:
     transport_patterns: []              # see below
     # transport_timeout: 1800           # optional, seconds
 ```
+
+Authentication is never implicit. With `token_env` set, that bearer token is
+required: if the secret cannot be read in the execution context — for example
+where no profile secret scope is bound, as can happen on worker threads of a
+multiplexed gateway — the transport fails explicitly instead of silently
+calling the service unauthenticated. Where no credential can be bound, use
+the explicit tokenless configuration instead: omit `token_env`, set
+`allow_unauthenticated: true` in the plugin settings, and use a loopback
+endpoint (the transport enforces both). Loopback is reachability, not caller
+authentication: any process on the host can reach a loopback service, so a
+tokenless service must decide for itself who may ask and who may answer.
 
 The protocol is deliberately small. Hermes POSTs the request to
 `{endpoint}/v1/approval-requests`:
@@ -385,19 +396,30 @@ The protocol is deliberately small. Hermes POSTs the request to
 }
 ```
 
-The service stores it as pending (reply `202`, or `200` with an immediate
-decision) and answers polls of `GET {endpoint}/v1/approval-requests/{request_id}`
-with `{"request_id", "request_digest", "status": "pending" | "decided" |
-"expired", "choice", "decided_by"}`. The pending state lives in the service,
-so a decision may arrive minutes later — the transport long-polls inside the
-host-enforced deadline. A decision is accepted only when the echoed
-`request_id` and `request_digest` match the request exactly and `choice` is
-one of the request's `allowed_choices`. Any mismatch, malformed body, HTTP
-error, expiry or deadline overrun fails the transport, which denies under the
-default fallback; a service failure is never reported as a human "deny".
-`decided_by` is the authority's own identity string, recorded by the service
-and the plugin for audit. A minimal example service ships in the plugin's
-README.
+The service stores it as pending (reply `202` — the body may be empty — or
+`200` with an immediate decision) and answers polls of
+`GET {endpoint}/v1/approval-requests/{request_id}` with `{"request_id",
+"request_digest", "status": "pending" | "decided" | "expired", "choice",
+"decided_by"}`. The pending state lives in the service, so a decision may
+arrive minutes later — the transport long-polls inside the host-enforced
+deadline. Every response body, including a `pending` one, must echo the
+request's `request_id` and `request_digest` exactly, and a decision is
+accepted only when `choice` is one of the request's `allowed_choices`. Any
+mismatch, malformed body, HTTP error, expiry or deadline overrun fails the
+transport, which denies under the default fallback; a service failure is
+never reported as a human "deny". The configured origin is the only trusted
+one: the client refuses redirects, never routes a loopback endpoint through
+an environment proxy, and caps response bodies. `decided_by` is the
+authority's self-declared identity string — not an authenticated one; the
+plugin records it in its log with control characters stripped and the length
+capped. A minimal example service ships in the plugin's README.
+
+What leaves the machine is exactly the request JSON above — the redacted
+command/description display text, the pattern keys, the surface, the allowed
+choices and the timeout — sent to the endpoint the operator configured, and
+nowhere else. How long the service retains requests and decisions is the
+operator's responsibility; Hermes keeps no copy of its own beyond the
+observer-hook records described below.
 
 Two host settings tune the transport path (both opt-in; unset = stock
 behaviour):
@@ -412,13 +434,41 @@ behaviour):
   normally ends the gate and the transport never sees the request; for a
   listed pattern class the APPROVE is downgraded to an escalation and the
   transport decides. Guardian DENY behaviour is unchanged. With the default
-  empty list the guardian keeps the last word, exactly as stock. Coverage
-  lives in host config, not in the plugin, because transports do not
-  participate in detection or authorization policy.
+  empty list the guardian keeps the last word. Coverage lives in host
+  config, not in the plugin, because transports do not participate in
+  detection or authorization policy. Three properties of the list are worth
+  knowing before relying on it:
+
+  - Pattern keys are detector descriptions, **not a stable API**. If a
+    detector renames a description in an upgrade, the old key silently
+    stops matching and that class returns to the guardian's final word —
+    re-check the list after upgrades.
+  - On a covered class the request offers only `once` and `deny`: the
+    external authority answers for that one operation, and its decision is
+    never persisted by the host as a session or permanent grant. Grants
+    already made before a class was listed are not revoked, and the
+    explicit `transport_fallback: builtin` opt-in is not governed by the
+    list.
+  - A malformed `transport_patterns` value — or an unreadable config —
+    fails closed: with a non-builtin transport selected, classes escalate
+    to the transport rather than degrading to a final guardian approval.
+
+Scope: the transport path covers the command and `execute_code` approval
+gates. A pending request is not durable — it dies with the process, and the
+command is denied. Paths that never reach the gate are not covered:
+one-shot runs (`hermes -z`), `--yolo`, and `approvals.mode: off` bypass
+approvals entirely, with or without a transport selected. Transport
+presentation runs on a bounded host worker pool (8 workers); a long
+`transport_timeout` holds one worker for its duration.
 
 Observer plugins can tell who answered: on the transport path,
-`post_approval_response` now carries `decided_by="transport:<name>"`
-alongside `surface="transport:<name>"`, the request id and the digest.
+`post_approval_response` carries `decided_by="transport:<name>"` alongside
+`surface="transport:<name>"`, the request id and the digest — so the same
+observer/audit subscribers that already consume `choice` and `surface` can
+distinguish a transport decision from a local one. `decided_by` is attached
+only when the transport actually produced a decision; a transport failure
+carries `transport_failure` (the host's failure kind) instead, and no
+`decided_by`.
 
 ### Migration for existing users
 
