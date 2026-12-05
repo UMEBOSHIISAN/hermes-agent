@@ -1722,7 +1722,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # transport is used only when named explicitly. Transport timeout/error/invalid response
         # DENIES unless transport_fallback is "builtin". Presentation only: plugins cannot detect,
         # suppress, or auto-approve commands outside a correlated human response.
-        "approval": {"transport": "builtin", "transport_fallback": "deny"},
+        # transport_patterns: pattern keys the operator routes to the selected transport — for those
+        # classes a smart-mode guardian APPROVE escalates to the transport instead of finally
+        # approving ([] = the guardian keeps the last word, stock behaviour). transport_timeout:
+        # optional deadline in seconds for the transport path only, so an external authority can be
+        # given a longer window than interactive prompts; None = approvals.timeout governs it too.
+        "approval": {"transport": "builtin", "transport_fallback": "deny",
+                     "transport_patterns": [], "transport_timeout": None},
         # Writes to agent-instruction files (AGENTS.md/CLAUDE.md/SOUL.md/.cursorrules, project-local
         # .hermes config) always need human approval, even under yolo. Extra patterns are fnmatch
         # globs on the basename (e.g. "*.mdc").

@@ -1017,7 +1017,7 @@ _ACTION_GATE = _GateSpec(
 
 def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: str,
                 pattern_keys: list[str], session_key: str, *,
-                human_present: bool) -> tuple[dict | None, bool]:
+                human_present: bool, escalate_approvals: bool = False) -> tuple[dict | None, bool]:
     """Guardian-LLM step -> ``(result, smart_denied_for_owner)``: a result ends the gate;
     ``smart_denied_for_owner`` means an interactive owner may still override the DENY for this
     one operation (once/deny only, nothing persists).
@@ -1026,9 +1026,19 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     command suppress review of later commands in the same broad detector category. A DENY
     counts toward the denial breaker even when an owner may override it. ESCALATE follows the
     normal, potentially persistent manual behavior.
+
+    ``escalate_approvals`` (operator-routed transport jurisdiction, see
+    :func:`approval.context._transport_has_jurisdiction`): an APPROVE for a pattern class the
+    operator gave to the selected approval transport is advisory only — it escalates to the
+    transport instead of finally approving, so the guardian cannot pre-empt the external
+    authority the operator believes is watching that class. DENY is unaffected.
     """
     verdict = _smart_verdict(command, description, pattern_key, pattern_keys, session_key)
     if verdict == "approve":
+        if escalate_approvals:
+            logger.debug("Smart approval: escalating '%s' to the selected approval transport "
+                         "(transport_patterns jurisdiction)", command[:60])
+            return None, False
         _reset_denials(session_key)
         logger.debug(spec.smart_log.format(command=command[:60], description=description, session_key=session_key))
         return {"approved": True, "message": None, "smart_approved": True, "description": description}, False
@@ -1080,8 +1090,11 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     smart_denied = False
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
     if smart and not manual_only:
-        result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
-                                           session_key, human_present=is_cli or is_gateway or is_ask)
+        result, smart_denied = _smart_gate(
+            spec, command, description, pattern_key, pattern_keys, session_key,
+            human_present=is_cli or is_gateway or is_ask,
+            escalate_approvals=spec.transport and approval_context._transport_has_jurisdiction(pattern_keys),
+        )
         if result is not None:
             return result
     pending_body = pending_body() if pending_body else None

@@ -439,3 +439,62 @@ def _get_approval_transport_config() -> tuple[str, str | None]:
         # prompt on a built-in surface the operator may not be watching.
         return "config-error", None
     return selected or "builtin", "builtin" if fallback == "builtin" else None
+
+
+def _get_transport_patterns() -> list[str]:
+    """Pattern keys the operator routed to the selected approval transport
+    (``security.approval.transport_patterns``, default []). Matching is
+    case-insensitive on the whole key; entries are pattern keys as the
+    detectors name them (e.g. "delete in root path")."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = ((load_config_readonly() or {}).get("security") or {}).get("approval") or {}
+        raw = cfg.get("transport_patterns") or []
+    except Exception:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [key for item in raw if (key := str(item).strip().lower())]
+
+
+def _get_transport_timeout() -> int | None:
+    """``security.approval.transport_timeout`` in seconds when set to a
+    positive value, else None (the transport path then uses
+    ``approvals.timeout`` like every other surface). Clamped to the same
+    platform-safe cap as :func:`_get_approval_timeout`."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = ((load_config_readonly() or {}).get("security") or {}).get("approval") or {}
+        raw = cfg.get("transport_timeout")
+        if raw is None:
+            return None
+        value = int(raw)
+    except (ValueError, TypeError):
+        return None
+    except Exception:
+        return None
+    if value <= 0:
+        return None
+    try:
+        from agent.deadline import MAX_SAFE_TIMEOUT_S
+        return min(value, int(MAX_SAFE_TIMEOUT_S))
+    except Exception:
+        return value
+
+
+def _transport_has_jurisdiction(pattern_keys) -> bool:
+    """True when a non-builtin approval transport is selected AND any of
+    *pattern_keys* is listed in ``security.approval.transport_patterns``:
+    the operator gave that pattern class to the external authority, so a
+    smart-mode guardian APPROVE for it escalates to the transport instead
+    of finally approving. An empty list (the default) or the builtin
+    transport leaves the guardian's word final, exactly as stock."""
+    selected, _fallback = _get_approval_transport_config()
+    if selected in ("builtin", "config-error"):
+        return False
+    patterns = set(_get_transport_patterns())
+    if not patterns:
+        return False
+    return any(str(key).strip().lower() in patterns for key in pattern_keys or ())

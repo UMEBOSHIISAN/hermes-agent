@@ -222,7 +222,11 @@ def _present_with_selected_transport(*, command: str, description: str, pattern_
         from agent.redact import redact_approval_display
         from hermes_cli.approval_transport import ApprovalRequest, invoke_approval_transport
 
-        timeout_seconds = _ctx._get_approval_timeout()
+        # An operator may give the transport path its own, longer deadline
+        # (security.approval.transport_timeout): an external authority answers
+        # on human timescales, and lengthening approvals.timeout would stretch
+        # every interactive prompt too. Unset = approvals.timeout, as stock.
+        timeout_seconds = _ctx._get_transport_timeout() or _ctx._get_approval_timeout()
         request = ApprovalRequest.create(
             command=redact_approval_display(command, force=True),
             description=redact_approval_display(description, force=True), pattern_key=pattern_key,
@@ -249,7 +253,12 @@ def _present_with_selected_transport(*, command: str, description: str, pattern_
             is_interrupted=is_interrupted,
         )
         human.outcome = result.choice if result.failure is None else f"transport_{result.failure}"
-    _ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=human.outcome)
+    # Attribute the decider: without decided_by, an externally-decided approval is
+    # indistinguishable from a local one in observer records. The authority-side
+    # identity itself travels in the transport's own protocol/audit trail; the
+    # host records only which transport answered (or failed) for this request.
+    _ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=human.outcome,
+                             decided_by=f"transport:{name}")
     return _attempt(name, result.choice, result.failure, fallback)
 
 
