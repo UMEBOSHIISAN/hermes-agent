@@ -65,6 +65,23 @@ The full set of keys:
 Setting `approvals.mode: off` disables all safety prompts. Use only in trusted environments (CI/CD, containers, etc.).
 :::
 
+### Approval transports (`security.approval.*`)
+
+By default a prompt is answered on Hermes' own surfaces (CLI/TUI panel,
+gateway chat, Desktop). `security.approval.transport` instead selects a
+plugin-provided approval transport — where the prompt is answered — while
+detection, allowed scopes, persistence and final authorization stay with
+Hermes. The bundled `external-approval` plugin registers `external-http`,
+which carries prompts to an operator-run HTTP approval service; the full
+protocol is in [Plugins](./features/plugins.md#approval-transports).
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `transport` | `builtin` | Name of the selected transport; `builtin` = Hermes' own surfaces. |
+| `transport_fallback` | `deny` | A failed transport denies. The exact value `builtin` deliberately falls back to the built-in surfaces instead. |
+| `transport_patterns` | `[]` | Pattern keys (detector descriptions, e.g. `"delete in root path"`) routed to the selected transport: in smart mode a guardian APPROVE for a listed class escalates to the transport instead of finally approving. Empty = the guardian keeps the last word. |
+| `transport_timeout` | unset | Deadline in seconds for the transport path only, replacing `approvals.timeout` there — a longer window for an external authority without lengthening interactive prompts. |
+
 ### YOLO Mode
 
 YOLO mode bypasses **all** dangerous command approval prompts for the current session. It can be activated three ways:

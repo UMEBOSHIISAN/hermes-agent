@@ -345,6 +345,81 @@ intentionally **no plugin approval policy, auto-allow callback, or required
 may use the plugin capability-consent model, but transport selection does not
 grant it.
 
+#### Bundled generic transport: `external-http` (external approval service)
+
+The bundled `external-approval` plugin registers one generic transport,
+`external-http`, for operators whose approval authority is a separate HTTP
+service (a policy service, a ticketing system, a review queue). It contains no
+policy of its own: it carries the request to the service and brings the
+decision back.
+
+```yaml
+plugins:
+  enabled: [external-approval]
+  entries:
+    external-approval:
+      settings:
+        endpoint: "https://approvals.example.invalid"  # https; http only on loopback
+        token_env: EXTERNAL_APPROVAL_TOKEN              # bearer token lives in .env / secret scope
+
+security:
+  approval:
+    transport: external-http
+    transport_fallback: deny            # default
+    transport_patterns: []              # see below
+    # transport_timeout: 1800           # optional, seconds
+```
+
+The protocol is deliberately small. Hermes POSTs the request to
+`{endpoint}/v1/approval-requests`:
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "<host uuid>", "request_digest": "<sha256 hex>",
+  "command": "<redacted display text>", "description": "<why this was flagged>",
+  "pattern_key": "delete in root path", "pattern_keys": ["delete in root path"],
+  "surface": "cli",
+  "allowed_choices": ["once", "session", "always", "deny"],
+  "timeout_seconds": 300
+}
+```
+
+The service stores it as pending (reply `202`, or `200` with an immediate
+decision) and answers polls of `GET {endpoint}/v1/approval-requests/{request_id}`
+with `{"request_id", "request_digest", "status": "pending" | "decided" |
+"expired", "choice", "decided_by"}`. The pending state lives in the service,
+so a decision may arrive minutes later — the transport long-polls inside the
+host-enforced deadline. A decision is accepted only when the echoed
+`request_id` and `request_digest` match the request exactly and `choice` is
+one of the request's `allowed_choices`. Any mismatch, malformed body, HTTP
+error, expiry or deadline overrun fails the transport, which denies under the
+default fallback; a service failure is never reported as a human "deny".
+`decided_by` is the authority's own identity string, recorded by the service
+and the plugin for audit. A minimal example service ships in the plugin's
+README.
+
+Two host settings tune the transport path (both opt-in; unset = stock
+behaviour):
+
+- `security.approval.transport_timeout` — a deadline in seconds for the
+  transport path only, replacing `approvals.timeout` there. An external
+  authority answers on human timescales; this gives it a longer window
+  without lengthening every interactive prompt.
+- `security.approval.transport_patterns` — a list of pattern keys (the
+  detector descriptions, e.g. `"delete in root path"`) the operator routes
+  to the selected transport. In `approvals.mode: smart`, a guardian APPROVE
+  normally ends the gate and the transport never sees the request; for a
+  listed pattern class the APPROVE is downgraded to an escalation and the
+  transport decides. Guardian DENY behaviour is unchanged. With the default
+  empty list the guardian keeps the last word, exactly as stock. Coverage
+  lives in host config, not in the plugin, because transports do not
+  participate in detection or authorization policy.
+
+Observer plugins can tell who answered: on the transport path,
+`post_approval_response` now carries `decided_by="transport:<name>"`
+alongside `surface="transport:<name>"`, the request id and the digest.
+
 ### Migration for existing users
 
 When you upgrade to a version of Hermes that has opt-in plugins (config schema v21+), any user plugins already installed under `~/.hermes/plugins/` that weren't already in `plugins.disabled` are **automatically grandfathered** into `plugins.enabled`. Your existing setup keeps working. Bundled standalone plugins are NOT grandfathered — even existing users have to opt in explicitly. (Bundled platform/backend plugins never needed grandfathering because they were never gated.)
