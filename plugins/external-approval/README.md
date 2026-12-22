@@ -18,6 +18,7 @@ plugins:
         endpoint: "https://approvals.example.invalid"   # base URL of your service
         token_env: EXTERNAL_APPROVAL_TOKEN              # secret holding the bearer token
         # poll_interval_seconds: 1                      # optional
+        # require_provenance: true                      # optional, see Protocol
 
 security:
   approval:
@@ -79,8 +80,26 @@ GET {endpoint}/v1/approval-requests/{request_id}
 → { "request_id": "…", "request_digest": "…",
     "status": "pending" | "decided" | "expired",
     "choice": "once" | "session" | "always" | "deny",   // when decided
-    "decided_by": "<your authority's identity string>" } // when decided
+    "decided_by": "<your authority's identity string>", // when decided
+    "provenance": { "kind": "surface_action" | "rule" | "user_quote",
+                    "ref": "<cited record id>",
+                    "digest": "<sha256 hex of the cited record>" } }
+    // provenance: when decided and the service issues one
 ```
+
+A decided body may cite its basis as a `provenance` object: the
+approval-surface action that produced the decision (`surface_action`),
+a standing rule (`rule`), or a recorded user utterance that a quote
+release folded (`user_quote`) — in each case the `ref` of the cited
+record and that record's SHA-256 `digest`. With the plugin setting
+`require_provenance: true`, a decided payload without a well-formed
+citation fails the transport (and therefore denies): no citation, no
+approval. The transport's check is shape-only — kind, non-empty ref,
+64-char lowercase hex digest. It holds no store and cannot verify a
+digest against the cited record; verifying the citation before folding
+the decision is the service's own duty. The citation's kind and ref
+(and the digest's first 12 chars) are written to the plugin's audit
+log alongside `decided_by`.
 
 Every response body — including a `pending` one — must echo the request's
 `request_id` and `request_digest` exactly, and the transport accepts a

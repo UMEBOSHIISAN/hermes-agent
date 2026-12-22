@@ -28,6 +28,14 @@ _DRIBBLE_BYTES = 20
 _DRIBBLE_INTERVAL_SECONDS = 0.3
 _dribble_tick = threading.Event()
 
+# A well-formed provenance citation, as a service that issues citations
+# would attach to a decision it folded from its approval surface.
+_VALID_PROVENANCE = {
+    "kind": "surface_action",
+    "ref": "bridge-item-123",
+    "digest": "a" * 64,
+}
+
 
 class _ServiceState:
     def __init__(self):
@@ -91,7 +99,15 @@ def _make_handler(state):
                 body = {}
             state.posts.append(body)
             mode = state.mode
-            if mode == "immediate":
+            if mode == "immediate_provenance":
+                self._send_json(200, {
+                    "request_id": body.get("request_id"),
+                    "request_digest": body.get("request_digest"),
+                    "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": dict(_VALID_PROVENANCE),
+                })
+            elif mode == "immediate":
                 self._send_json(200, {
                     "request_id": body.get("request_id"),
                     "request_digest": body.get("request_digest"),
@@ -228,6 +244,52 @@ def _make_handler(state):
                     **base, "status": "decided", "choice": "deny",
                     "decided_by": "test-authority",
                 })
+            elif mode == "prov_ok":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": dict(_VALID_PROVENANCE),
+                })
+            elif mode == "prov_user_quote":
+                # A quote release reaches the transport as an ordinary
+                # decided payload; its citation kind is user_quote.
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "quote-release",
+                    "provenance": {"kind": "user_quote",
+                                   "ref": "utterance-42",
+                                   "digest": "b" * 64},
+                })
+            elif mode == "prov_bad_digest":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "rule", "ref": "rule-1",
+                                   "digest": "not-a-hex-digest"},
+                })
+            elif mode == "prov_bad_kind":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "hunch", "ref": "rule-1",
+                                   "digest": "c" * 64},
+                })
+            elif mode == "prov_empty_ref":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "rule", "ref": "",
+                                   "digest": "d" * 64},
+                })
+            elif mode == "pending_then_prov":
+                if count < 3:
+                    self._send_json(200, {**base, "status": "pending"})
+                else:
+                    self._send_json(200, {
+                        **base, "status": "decided", "choice": "once",
+                        "decided_by": "test-authority",
+                        "provenance": dict(_VALID_PROVENANCE),
+                    })
             elif mode == "dribble":
                 self._send_dribbled_json(200, {
                     **base, "status": "decided", "choice": "once",
@@ -315,6 +377,12 @@ def _token_settings(endpoint):
         "poll_interval_seconds": 0.05,
         "token_env": "EXTERNAL_APPROVAL_TOKEN",
     }
+
+
+def _prov_settings(endpoint):
+    settings = _settings(endpoint)
+    settings["require_provenance"] = True
+    return settings
 
 
 def test_transport_registers_through_real_discovery(service, plugin_home):
@@ -707,6 +775,121 @@ def test_dribbling_poll_response_fails_closed_and_recovers(service, plugin_home)
     assert elapsed < 8
 
     state.mode = "approve"
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+def test_provenance_required_missing_citation_fails_closed(service, plugin_home):
+    # P1: require_provenance on, and the service's decided body carries
+    # no citation at all — the decision must not reach the host.
+    state, endpoint = service
+    state.mode = "approve"  # decides without a provenance object
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_required_valid_citation_approves(service, plugin_home):
+    # P2, poll path: a well-formed citation passes shape validation.
+    state, endpoint = service
+    state.mode = "prov_ok"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+def test_provenance_required_immediate_decision_approves(service, plugin_home):
+    # P2, create path: an immediate decision carrying a citation is
+    # accepted without polling.
+    state, endpoint = service
+    state.mode = "immediate_provenance"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts == {}
+
+
+def test_provenance_malformed_digest_fails_closed(service, plugin_home):
+    # P3: the digest is not 64-char lowercase hex.
+    state, endpoint = service
+    state.mode = "prov_bad_digest"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_unknown_kind_fails_closed(service, plugin_home):
+    # P3: the citation kind is not one the protocol defines.
+    state, endpoint = service
+    state.mode = "prov_bad_kind"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_empty_ref_fails_closed(service, plugin_home):
+    # P3: the citation names no record.
+    state, endpoint = service
+    state.mode = "prov_empty_ref"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_not_required_by_default(service, plugin_home):
+    # P4: the setting defaults off — a citation-less decision from a
+    # service that issues none keeps working exactly as before.
+    state, endpoint = service
+    state.mode = "approve"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+def test_provenance_pending_then_decided_with_citation(service, plugin_home):
+    # P5: pending answers carry no citation and none is demanded of
+    # them; the eventual decided answer carries it and is accepted.
+    state, endpoint = service
+    state.mode = "pending_then_prov"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    request = _request()
+    result = invoke_approval_transport(registered.present, request, timeout_seconds=5)
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts[request.request_id] >= 3
+
+
+def test_provenance_user_quote_citation_approves(service, plugin_home):
+    # The quote-release path: the endpoint folds a recorded-utterance
+    # release into an ordinary decided payload whose citation kind is
+    # user_quote; the transport's shape validation accepts it.
+    state, endpoint = service
+    state.mode = "prov_user_quote"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
     result = invoke_approval_transport(
         registered.present, _request(), timeout_seconds=5
     )
