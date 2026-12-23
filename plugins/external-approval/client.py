@@ -27,7 +27,19 @@ Protocol (the service is any HTTP service; Hermes is the client):
   decision exists, and the transport does not guess which to believe.
 - ``GET {endpoint}/v1/approval-requests/{request_id}`` → ``200`` with
   ``{request_id, request_digest, status: pending|decided|expired,
-  choice (when decided), decided_by (when decided)}``.
+  choice (when decided), decided_by (when decided),
+  provenance (when decided and the service issues one)}``.
+
+A decision may carry a *provenance* citation — the basis the decision
+rests on, as ``{kind, ref, digest}``: the approval-surface action that
+produced it (``surface_action``), a standing rule (``rule``) or a
+recorded user utterance a quote release folded (``user_quote``), with
+the cited record's SHA-256 digest. With the ``require_provenance``
+setting on, a decided payload without a well-formed citation fails the
+transport. The check here is shape-only: this plugin holds no store and
+cannot verify a digest against the cited record — that verification is
+the service's duty before it folds a decision. What the transport
+guarantees is the fail-closed half: no citation, no approval.
 
 Every response body must echo the request id and digest exactly — including
 a ``pending`` body: an unbound "pending" could park the gate on a request
@@ -55,8 +67,10 @@ Configuration lives in this plugin's settings
 (``plugins.entries.external-approval.settings``): ``endpoint`` (base URL;
 https anywhere, http only for loopback), ``token_env`` (name of the
 secret holding the bearer token — set it explicitly; there is no implicit
-default), ``allow_unauthenticated`` (tokenless opt-in, loopback only)
-and ``poll_interval_seconds`` (default 1).
+default), ``allow_unauthenticated`` (tokenless opt-in, loopback only),
+``require_provenance`` (a decided payload must carry a well-formed
+provenance citation; default off) and ``poll_interval_seconds``
+(default 1).
 """
 
 from __future__ import annotations
@@ -81,6 +95,8 @@ from agent.secret_scope import UnscopedSecretError, get_secret
 logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 1
+_PROVENANCE_KINDS = ("surface_action", "rule", "user_quote")
+_HEX_DIGITS = frozenset("0123456789abcdef")
 _DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 _MAX_CALL_SECONDS = 10.0  # per HTTP call; the poll loop owns the overall deadline
 _MAX_RESPONSE_BYTES = 64 * 1024  # a decision payload is a few hundred bytes
@@ -247,7 +263,36 @@ def _check_binding(payload: dict, request) -> None:
         raise TransportUnavailable("approval service response is not bound to this request")
 
 
-def _decision_from(payload: dict, request):
+def _check_provenance_shape(payload: dict) -> None:
+    """Shape-only validation of a decision's provenance citation.
+
+    With ``require_provenance`` set, a decided payload must cite the
+    basis of the decision: an object with a known ``kind``, a non-empty
+    ``ref`` string and a 64-char lowercase hex ``digest``. The transport
+    holds no store, so it cannot check the citation is *true* — digest
+    verification against the cited record is the service's own duty
+    before it folds the decision. The transport's part is narrower and
+    still fail-closed: a decision that arrives with no citation at all,
+    or a malformed one, never reaches the host as an approval."""
+    prov = payload.get("provenance")
+    if not isinstance(prov, dict):
+        raise TransportUnavailable(
+            "approval service returned a decision without provenance")
+    if prov.get("kind") not in _PROVENANCE_KINDS:
+        raise TransportUnavailable(
+            "approval service returned a decision with an unknown provenance kind")
+    ref = prov.get("ref")
+    if not isinstance(ref, str) or not ref.strip():
+        raise TransportUnavailable(
+            "approval service returned a decision with an empty provenance ref")
+    digest = prov.get("digest")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in _HEX_DIGITS for ch in digest)):
+        raise TransportUnavailable(
+            "approval service returned a decision with a malformed provenance digest")
+
+
+def _decision_from(payload: dict, request, require_provenance: bool = False):
     """A validated decision for *payload*, None while pending. Raises on any
     binding failure, and a decision's choice must be one the host offered."""
     _check_binding(payload, request)
@@ -261,13 +306,22 @@ def _decision_from(payload: dict, request):
     choice = payload.get("choice")
     if choice not in request.allowed_choices:
         raise TransportUnavailable("approval service returned a choice the host did not offer")
+    if require_provenance:
+        _check_provenance_shape(payload)
     if payload.get("decided_by"):
         logger.info("External approval %s decided by %s: %s",
                     request.request_id, _log_safe(payload["decided_by"]), choice)
+    prov = payload.get("provenance")
+    if isinstance(prov, dict):
+        logger.info("External approval %s provenance: kind=%s ref=%s digest=%s",
+                    request.request_id, _log_safe(prov.get("kind", "")),
+                    _log_safe(prov.get("ref", "")),
+                    _log_safe(str(prov.get("digest", ""))[:12]))
     return request.respond(choice)
 
 
-def _create_decision(status: int, payload: dict | None, request):
+def _create_decision(status: int, payload: dict | None, request,
+                     require_provenance: bool = False):
     """The create call's answer: a validated decision, or None while pending.
 
     The (HTTP status, body state) pair is the contract, not either half
@@ -290,7 +344,7 @@ def _create_decision(status: int, payload: dict | None, request):
             raise TransportUnavailable(
                 "approval service answered the create call with HTTP 200 "
                 "but no decision body")
-        decision = _decision_from(payload, request)
+        decision = _decision_from(payload, request, require_provenance)
         if decision is None:
             raise TransportUnavailable(
                 "approval service answered the create call with HTTP 200 "
@@ -312,6 +366,7 @@ def make_present(ctx):
         endpoint, token, poll_interval = _settings(ctx)
         if not endpoint:
             raise TransportUnavailable("external approval endpoint is not configured")
+        require_provenance = ctx.get_config("require_provenance", False) is True
         # Finish inside the host deadline: a result the host has already
         # discarded cannot authorize anything, so stop polling just short of it.
         margin = max(0.25, min(2.0, request.timeout_seconds * 0.1))
@@ -319,7 +374,7 @@ def make_present(ctx):
         opener = _opener(endpoint)
         status, payload = _call(opener, "POST", f"{endpoint}/v1/approval-requests",
                                 token=token, body=_request_body(request), deadline=deadline)
-        decision = _create_decision(status, payload, request)
+        decision = _create_decision(status, payload, request, require_provenance)
         while decision is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -330,7 +385,7 @@ def make_present(ctx):
             if status != 200 or payload is None:
                 raise TransportUnavailable(
                     f"approval service answered the poll call with HTTP {status}")
-            decision = _decision_from(payload, request)
+            decision = _decision_from(payload, request, require_provenance)
         return decision
 
     return present
