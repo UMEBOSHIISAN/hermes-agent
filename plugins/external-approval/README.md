@@ -94,7 +94,9 @@ release folded (`user_quote`) — in each case the `ref` of the cited
 record and that record's SHA-256 `digest`. With the plugin setting
 `require_provenance: true`, a decided payload without a well-formed
 citation fails the transport (and therefore denies): no citation, no
-approval. The transport's check is shape-only — kind, non-empty ref,
+approval. The setting must be an unquoted YAML boolean; any other value,
+such as the string `"true"`, fails the transport before any request is
+sent, rather than silently turning the check off. The transport's check is shape-only — kind, non-empty ref,
 64-char lowercase hex digest. It holds no store and cannot verify a
 digest against the cited record; verifying the citation before folding
 the decision is the service's own duty. The citation's kind and ref

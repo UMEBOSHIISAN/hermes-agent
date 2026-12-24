@@ -895,3 +895,34 @@ def test_provenance_user_quote_citation_approves(service, plugin_home):
     )
     assert result.choice == "once"
     assert result.failure is None
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
+def test_provenance_non_boolean_setting_fails_closed(service, plugin_home, value):
+    # A quoted "true" must not read as "off": the operator meant to demand
+    # citations, so an uncited approval must not get through — and no
+    # request leaves the host under a setting nobody can vouch for.
+    state, endpoint = service
+    state.mode = "approve"  # decides without a provenance object
+    settings = _settings(endpoint)
+    settings["require_provenance"] = value
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+    assert state.posts == []
+
+
+def test_provenance_explicit_false_keeps_check_off(service, plugin_home):
+    state, endpoint = service
+    state.mode = "approve"
+    settings = _settings(endpoint)
+    settings["require_provenance"] = False
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None

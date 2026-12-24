@@ -69,7 +69,8 @@ https anywhere, http only for loopback), ``token_env`` (name of the
 secret holding the bearer token — set it explicitly; there is no implicit
 default), ``allow_unauthenticated`` (tokenless opt-in, loopback only),
 ``require_provenance`` (a decided payload must carry a well-formed
-provenance citation; default off) and ``poll_interval_seconds``
+provenance citation; default off; a non-boolean value fails the
+transport) and ``poll_interval_seconds``
 (default 1).
 """
 
@@ -186,6 +187,20 @@ def _resolve_token(ctx, endpoint: str) -> str | None:
             "unauthenticated operation is loopback-only: configure a token "
             "(token_env) for a non-loopback approval endpoint")
     return None
+
+
+def _require_provenance(ctx) -> bool:
+    """The ``require_provenance`` setting: a real boolean, or unset (off).
+
+    Anything else (a quoted ``"true"``, ``1``, an empty value) is a
+    configuration failure. Reading it as "off" would silently drop the check
+    the operator meant to turn on, so the transport fails instead."""
+    value = ctx.get_config("require_provenance", False)
+    if not isinstance(value, bool):
+        raise TransportUnavailable(
+            "require_provenance must be true or false (an unquoted YAML boolean), "
+            f"not {value!r}")
+    return value
 
 
 def _settings(ctx) -> tuple[str, str | None, float]:
@@ -405,7 +420,7 @@ def make_present(ctx):
         endpoint, token, poll_interval = _settings(ctx)
         if not endpoint:
             raise TransportUnavailable("external approval endpoint is not configured")
-        require_provenance = ctx.get_config("require_provenance", False) is True
+        require_provenance = _require_provenance(ctx)
         # Finish inside the host deadline: a result the host has already
         # discarded cannot authorize anything, so stop polling just short of it.
         margin = max(0.25, min(2.0, request.timeout_seconds * 0.1))
