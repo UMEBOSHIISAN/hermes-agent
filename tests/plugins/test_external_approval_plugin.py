@@ -1014,6 +1014,30 @@ def test_zero_outage_seconds_fails_on_the_first_missed_poll(service, plugin_home
     assert list(state.get_counts.values()) == [1]
 
 
+def test_answer_after_the_outage_limit_does_not_approve(service, plugin_home):
+    # The next poll would approve, but only after the limit has passed.
+    state, endpoint = service
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_interval_seconds": 0.5, "poll_outage_seconds": 0.2}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_slow_answer_cannot_stretch_the_outage_limit(service, plugin_home):
+    # The recovery poll dribbles its approval for about 6 seconds.
+    state, endpoint = service
+    state.mode = "dribble"
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0.5}
+    registered = _load_transport(plugin_home, settings)
+    started = time.monotonic()
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=30), timeout_seconds=30)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert time.monotonic() - started < 5
+
+
 @pytest.mark.parametrize("value", [-1, "30", True, float("nan"), float("inf")])
 def test_invalid_outage_seconds_fails_before_any_call(service, plugin_home, value):
     state, endpoint = service

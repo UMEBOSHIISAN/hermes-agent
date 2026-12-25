@@ -113,7 +113,8 @@ Once a request is stored, a brief outage of the service (a restart, a
 dropped connection) does not end it. A poll that gets no complete answer,
 or HTTP 408, 429, 500, 502, 503 or 504, is repeated until the service has
 been out for `poll_outage_seconds` (default 30, never past the request's
-deadline); `0` fails on the first missed poll. This only helps if the
+deadline); `0`, or a value no longer than the poll interval, fails on the
+first missed poll. This only helps if the
 service still knows the request after a restart: an unknown request (404)
 fails at once, like every other answer that is not valid. The create call
 is never repeated, so a service that is down when Hermes asks denies

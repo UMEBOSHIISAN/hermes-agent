@@ -465,7 +465,7 @@ def _await_decision(opener, url: str, request, *, token: str | None, deadline: f
                     poll_interval: float, outage_seconds: float,
                     required_kinds: tuple[str, ...]):
     """Poll a stored request until it is decided, riding out brief outages."""
-    outage_started = None
+    outage_ends = None  # set while the service is out; bounds the next poll too
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -473,16 +473,18 @@ def _await_decision(opener, url: str, request, *, token: str | None, deadline: f
         time.sleep(min(poll_interval, remaining))
         call_started = time.monotonic()
         try:
-            status, payload = _call(opener, "GET", url, token=token, body=None, deadline=deadline)
+            status, payload = _call(
+                opener, "GET", url, token=token, body=None,
+                deadline=deadline if outage_ends is None else min(deadline, outage_ends))
         except _TemporaryOutage as exc:
-            if outage_started is None:
-                outage_started = call_started
+            if outage_ends is None:
+                outage_ends = call_started + outage_seconds
                 logger.warning("External approval %s: %s; polling again for up to %g seconds",
                                request.request_id, exc, outage_seconds)
-            if time.monotonic() - outage_started >= outage_seconds:
-                raise
+            if time.monotonic() + poll_interval >= outage_ends:
+                raise  # the next poll would come too late to count
             continue
-        outage_started = None
+        outage_ends = None
         if status != 200 or payload is None:
             raise TransportUnavailable(
                 f"approval service answered the poll call with HTTP {status}")
