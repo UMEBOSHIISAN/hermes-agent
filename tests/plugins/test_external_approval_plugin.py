@@ -44,6 +44,9 @@ class _ServiceState:
         self.authorizations = []
         self.get_counts = {}
         self.redirect_hits = 0
+        # Answers for the first polls, before the mode takes over: an HTTP
+        # status, "drop" (hang up unanswered) or "truncate" (half a body).
+        self.poll_faults = []
 
 
 def _make_handler(state):
@@ -208,6 +211,18 @@ def _make_handler(state):
                 "request_id": request_id,
                 "request_digest": posted.get("request_digest"),
             }
+            if state.poll_faults:
+                fault = state.poll_faults.pop(0)
+                if isinstance(fault, int):
+                    self._send_empty(fault)
+                    return
+                self.close_connection = True
+                if fault == "truncate":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "500")
+                    self.end_headers()
+                    self.wfile.write(b'{"status": ')
+                return
             mode = state.mode
             if mode == "always_pending" or (
                 mode == "pending_then_approve" and count < 3
@@ -926,3 +941,124 @@ def test_provenance_explicit_false_keeps_check_off(service, plugin_home):
     )
     assert result.choice == "once"
     assert result.failure is None
+
+
+@pytest.mark.parametrize("fault", [408, 429, 500, 502, 503, 504, "drop", "truncate"])
+def test_brief_outage_while_pending_does_not_lose_the_decision(service, plugin_home, fault):
+    state, endpoint = service
+    state.poll_faults = [fault, fault]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("once", None)
+    assert len(state.posts) == 1  # the create call is not repeated
+
+
+def test_human_deny_after_an_outage_is_still_a_deny(service, plugin_home):
+    state, endpoint = service
+    state.mode = "deny"
+    state.poll_faults = [503]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", None)
+
+
+@pytest.mark.parametrize("status", [204, 302, 400, 401, 403, 404, 501])
+def test_definite_poll_error_fails_at_once(service, plugin_home, status):
+    # The mode would approve on the next poll, so a denial proves there was none.
+    state, endpoint = service
+    state.poll_faults = [status]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert list(state.get_counts.values()) == [1]
+
+
+def test_wrong_answer_after_an_outage_is_rejected(service, plugin_home):
+    state, endpoint = service
+    state.mode = "wrong_digest"
+    state.poll_faults = [503]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_outage_longer_than_the_limit_fails_closed(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503] * 1000
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0.3}
+    registered = _load_transport(plugin_home, settings)
+    started = time.monotonic()
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=30), timeout_seconds=30)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert time.monotonic() - started < 10
+    assert next(iter(state.get_counts.values())) > 1
+
+
+def test_outage_never_outlasts_the_request_deadline(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503] * 1000
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=1), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_zero_outage_seconds_fails_on_the_first_missed_poll(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert list(state.get_counts.values()) == [1]
+
+
+@pytest.mark.parametrize("value", [-1, "30", True, float("nan"), float("inf")])
+def test_invalid_outage_seconds_fails_before_any_call(service, plugin_home, value):
+    state, endpoint = service
+    settings = {**_settings(endpoint), "poll_outage_seconds": value}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert state.posts == []
+
+
+@pytest.mark.parametrize("mode, kinds, choice", [
+    ("prov_ok", ["surface_action"], "once"),
+    ("prov_user_quote", ["surface_action"], "deny"),
+    ("prov_user_quote", ["surface_action", "user_quote"], "once"),
+    ("immediate_provenance", ["rule"], "deny"),
+])
+def test_provenance_kinds_limits_what_can_approve(service, plugin_home, mode, kinds, choice):
+    state, endpoint = service
+    state.mode = mode
+    settings = {**_prov_settings(endpoint), "provenance_kinds": kinds}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert result.choice == choice
+    assert result.failure == (None if choice == "once" else "error")
+
+
+@pytest.mark.parametrize("settings", [
+    {"require_provenance": True, "provenance_kinds": []},
+    {"require_provenance": True, "provenance_kinds": "surface_action"},
+    {"require_provenance": True, "provenance_kinds": ["surface-action"]},
+    {"provenance_kinds": ["surface_action"]},
+])
+def test_unusable_provenance_kinds_fails_before_any_call(service, plugin_home, settings):
+    state, endpoint = service
+    state.mode = "prov_ok"
+    registered = _load_transport(plugin_home, {**_settings(endpoint), **settings})
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert state.posts == []
+
+
+def test_failure_reason_is_logged(service, plugin_home, caplog):
+    state, endpoint = service
+    state.mode = "expired"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    with caplog.at_level("WARNING"):
+        invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert "approval service expired the request" in caplog.text
