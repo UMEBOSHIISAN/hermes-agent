@@ -63,6 +63,13 @@ redirect could carry the bearer token to a different origin), a loopback
 endpoint is never routed through an environment proxy, and response
 bodies are size-capped.
 
+Once the service has stored a request, a brief outage does not end it: a
+poll that gets no answer (connection error, truncated body) or a temporary
+HTTP status is repeated until the service has been out for
+``poll_outage_seconds``. An answer that arrives and is wrong — another
+status, an unbound or malformed body — still fails at once, and the create
+call is never repeated.
+
 Configuration lives in this plugin's settings
 (``plugins.entries.external-approval.settings``): ``endpoint`` (base URL;
 https anywhere, http only for loopback), ``token_env`` (name of the
@@ -70,15 +77,20 @@ secret holding the bearer token — set it explicitly; there is no implicit
 default), ``allow_unauthenticated`` (tokenless opt-in, loopback only),
 ``require_provenance`` (a decided payload must carry a well-formed
 provenance citation; default off; a non-boolean value fails the
-transport) and ``poll_interval_seconds``
-(default 1).
+transport), ``provenance_kinds`` (the citation kinds accepted; default
+all; requires ``require_provenance``), ``poll_interval_seconds``
+(default 1) and ``poll_outage_seconds`` (default 30; 0 fails on the first
+missed poll).
 """
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import logging
+import math
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -99,12 +111,18 @@ _SCHEMA_VERSION = 1
 _PROVENANCE_KINDS = ("surface_action", "rule", "user_quote")
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _DEFAULT_POLL_INTERVAL_SECONDS = 1.0
+_DEFAULT_POLL_OUTAGE_SECONDS = 30.0
+_TEMPORARY_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_CALL_SECONDS = 10.0  # per HTTP call; the poll loop owns the overall deadline
 _MAX_RESPONSE_BYTES = 64 * 1024  # a decision payload is a few hundred bytes
 
 
 class TransportUnavailable(RuntimeError):
     """The approval service could not produce a valid correlated decision."""
+
+
+class _TemporaryOutage(TransportUnavailable):
+    """The service gave no usable answer to this call, but may to the next one."""
 
 
 def _is_loopback(host: str) -> bool:
@@ -203,6 +221,33 @@ def _require_provenance(ctx) -> bool:
     return value
 
 
+def _provenance_kinds(ctx, require_provenance: bool) -> tuple[str, ...]:
+    """The citation kinds accepted, from ``provenance_kinds`` (unset: all).
+
+    A restriction that cannot be applied as written is a configuration
+    failure, for the same reason as in :func:`_require_provenance`."""
+    value = ctx.get_config("provenance_kinds", None)
+    if value is None:
+        return _PROVENANCE_KINDS
+    if not isinstance(value, list) or not value or any(k not in _PROVENANCE_KINDS for k in value):
+        raise TransportUnavailable(
+            f"provenance_kinds must be a non-empty list of {', '.join(_PROVENANCE_KINDS)}, "
+            f"not {value!r}")
+    if not require_provenance:
+        raise TransportUnavailable(
+            "provenance_kinds has no effect without require_provenance: true")
+    return tuple(value)
+
+
+def _poll_outage_seconds(ctx) -> float:
+    value = ctx.get_config("poll_outage_seconds", _DEFAULT_POLL_OUTAGE_SECONDS)
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise TransportUnavailable(
+            f"poll_outage_seconds must be a number of seconds, 0 or more, not {value!r}")
+    return float(value)
+
+
 def _settings(ctx) -> tuple[str, str | None, float]:
     """(endpoint, token, poll_interval_seconds) from plugin settings + secret scope."""
     raw_endpoint = str(ctx.get_config("endpoint", "") or "").strip().rstrip("/")
@@ -261,6 +306,8 @@ def _read_bounded(resp, deadline: float) -> bytes:
                 pass  # deadline re-check above still bounds the loop
         chunk = resp.read1(min(8192, _MAX_RESPONSE_BYTES + 1 - total))
         if not chunk:
+            if getattr(resp, "length", None):  # bytes promised but not sent
+                raise _TemporaryOutage("approval service response was cut short")
             break
         chunks.append(chunk)
         total += len(chunk)
@@ -284,9 +331,12 @@ def _call(opener, method: str, url: str, *, token: str | None, body: dict | None
             status = resp.status
             raw = _read_bounded(resp, deadline)
     except urllib.error.HTTPError as exc:
-        raise TransportUnavailable(f"approval service answered HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise TransportUnavailable(f"approval service call failed: {exc}") from exc
+        failure = _TemporaryOutage if exc.code in _TEMPORARY_HTTP_STATUSES else TransportUnavailable
+        raise failure(f"approval service answered HTTP {exc.code}") from exc
+    except (OSError, http.client.HTTPException) as exc:  # URLError is an OSError
+        untrusted = isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)
+        failure = TransportUnavailable if untrusted else _TemporaryOutage
+        raise failure(f"approval service call failed: {exc}") from exc
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise TransportUnavailable("approval service response exceeds the size limit")
     if not raw:
@@ -300,13 +350,13 @@ def _call(opener, method: str, url: str, *, token: str | None, body: dict | None
     return status, payload
 
 
-def _log_safe(value) -> str:
+def _log_safe(value, limit: int = 128) -> str:
     """A service-supplied string for the audit log. ``decided_by`` is the
     authority's self-declared identity — not an authenticated one — and the
     service is trusted to decide, not to write into the operator's logs:
     drop control characters and cap the length."""
     text = str(value)
-    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)[:128]
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)[:limit]
 
 
 def _check_binding(payload: dict, request) -> None:
@@ -317,11 +367,11 @@ def _check_binding(payload: dict, request) -> None:
         raise TransportUnavailable("approval service response is not bound to this request")
 
 
-def _check_provenance_shape(payload: dict) -> None:
+def _check_provenance_shape(payload: dict, kinds: tuple[str, ...]) -> None:
     """Shape-only validation of a decision's provenance citation.
 
     With ``require_provenance`` set, a decided payload must cite the
-    basis of the decision: an object with a known ``kind``, a non-empty
+    basis of the decision: an object with an accepted ``kind``, a non-empty
     ``ref`` string and a 64-char lowercase hex ``digest``. The transport
     holds no store, so it cannot check the citation is *true* — digest
     verification against the cited record is the service's own duty
@@ -335,6 +385,9 @@ def _check_provenance_shape(payload: dict) -> None:
     if prov.get("kind") not in _PROVENANCE_KINDS:
         raise TransportUnavailable(
             "approval service returned a decision with an unknown provenance kind")
+    if prov["kind"] not in kinds:
+        raise TransportUnavailable(
+            f"provenance_kinds does not accept a decision based on {prov['kind']}")
     ref = prov.get("ref")
     if not isinstance(ref, str) or not ref.strip():
         raise TransportUnavailable(
@@ -346,9 +399,10 @@ def _check_provenance_shape(payload: dict) -> None:
             "approval service returned a decision with a malformed provenance digest")
 
 
-def _decision_from(payload: dict, request, require_provenance: bool = False):
+def _decision_from(payload: dict, request, required_kinds: tuple[str, ...] = ()):
     """A validated decision for *payload*, None while pending. Raises on any
-    binding failure, and a decision's choice must be one the host offered."""
+    binding failure, and a decision's choice must be one the host offered.
+    With *required_kinds*, it must cite provenance of one of those kinds."""
     _check_binding(payload, request)
     status = payload.get("status")
     if status == "pending":
@@ -360,11 +414,10 @@ def _decision_from(payload: dict, request, require_provenance: bool = False):
     choice = payload.get("choice")
     if choice not in request.allowed_choices:
         raise TransportUnavailable("approval service returned a choice the host did not offer")
-    if require_provenance:
-        _check_provenance_shape(payload)
-    if payload.get("decided_by"):
-        logger.info("External approval %s decided by %s: %s",
-                    request.request_id, _log_safe(payload["decided_by"]), choice)
+    if required_kinds:
+        _check_provenance_shape(payload, required_kinds)
+    logger.info("External approval %s decided by %s: %s", request.request_id,
+                _log_safe(payload.get("decided_by") or "(not stated)"), choice)
     prov = payload.get("provenance")
     if isinstance(prov, dict):
         logger.info("External approval %s provenance: kind=%s ref=%s digest=%s",
@@ -375,7 +428,7 @@ def _decision_from(payload: dict, request, require_provenance: bool = False):
 
 
 def _create_decision(status: int, payload: dict | None, request,
-                     require_provenance: bool = False):
+                     required_kinds: tuple[str, ...] = ()):
     """The create call's answer: a validated decision, or None while pending.
 
     The (HTTP status, body state) pair is the contract, not either half
@@ -398,7 +451,7 @@ def _create_decision(status: int, payload: dict | None, request,
             raise TransportUnavailable(
                 "approval service answered the create call with HTTP 200 "
                 "but no decision body")
-        decision = _decision_from(payload, request, require_provenance)
+        decision = _decision_from(payload, request, required_kinds)
         if decision is None:
             raise TransportUnavailable(
                 "approval service answered the create call with HTTP 200 "
@@ -406,6 +459,62 @@ def _create_decision(status: int, payload: dict | None, request,
         return decision
     raise TransportUnavailable(
         f"approval service answered the create call with HTTP {status}")
+
+
+def _await_decision(opener, url: str, request, *, token: str | None, deadline: float,
+                    poll_interval: float, outage_seconds: float,
+                    required_kinds: tuple[str, ...]):
+    """Poll a stored request until it is decided, riding out brief outages."""
+    outage_ends = None  # set while the service is out; bounds the next poll too
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TransportUnavailable("approval service did not decide before the deadline")
+        time.sleep(min(poll_interval, remaining))
+        call_started = time.monotonic()
+        try:
+            status, payload = _call(
+                opener, "GET", url, token=token, body=None,
+                deadline=deadline if outage_ends is None else min(deadline, outage_ends))
+        except _TemporaryOutage as exc:
+            if outage_ends is None:
+                outage_ends = call_started + outage_seconds
+                logger.warning("External approval %s: %s; polling again for up to %g seconds",
+                               request.request_id, exc, outage_seconds)
+            if time.monotonic() + poll_interval >= outage_ends:
+                raise  # the next poll would come too late to count
+            continue
+        outage_ends = None
+        if status != 200 or payload is None:
+            raise TransportUnavailable(
+                f"approval service answered the poll call with HTTP {status}")
+        decision = _decision_from(payload, request, required_kinds)
+        if decision is not None:
+            return decision
+
+
+def _decide(ctx, request):
+    endpoint, token, poll_interval = _settings(ctx)
+    if not endpoint:
+        raise TransportUnavailable("external approval endpoint is not configured")
+    require_provenance = _require_provenance(ctx)
+    kinds = _provenance_kinds(ctx, require_provenance)
+    required_kinds = kinds if require_provenance else ()
+    outage_seconds = _poll_outage_seconds(ctx)
+    # Finish inside the host deadline: a result the host has already
+    # discarded cannot authorize anything, so stop polling just short of it.
+    margin = max(0.25, min(2.0, request.timeout_seconds * 0.1))
+    deadline = time.monotonic() + max(request.timeout_seconds - margin, 0.1)
+    opener = _opener(endpoint)
+    url = f"{endpoint}/v1/approval-requests"
+    status, payload = _call(opener, "POST", url, token=token,
+                            body=_request_body(request), deadline=deadline)
+    decision = _create_decision(status, payload, request, required_kinds)
+    if decision is not None:
+        return decision
+    return _await_decision(opener, f"{url}/{request.request_id}", request, token=token,
+                           deadline=deadline, poll_interval=poll_interval,
+                           outage_seconds=outage_seconds, required_kinds=required_kinds)
 
 
 def make_present(ctx):
@@ -417,29 +526,11 @@ def make_present(ctx):
     """
 
     def present(request):
-        endpoint, token, poll_interval = _settings(ctx)
-        if not endpoint:
-            raise TransportUnavailable("external approval endpoint is not configured")
-        require_provenance = _require_provenance(ctx)
-        # Finish inside the host deadline: a result the host has already
-        # discarded cannot authorize anything, so stop polling just short of it.
-        margin = max(0.25, min(2.0, request.timeout_seconds * 0.1))
-        deadline = time.monotonic() + max(request.timeout_seconds - margin, 0.1)
-        opener = _opener(endpoint)
-        status, payload = _call(opener, "POST", f"{endpoint}/v1/approval-requests",
-                                token=token, body=_request_body(request), deadline=deadline)
-        decision = _create_decision(status, payload, request, require_provenance)
-        while decision is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TransportUnavailable("approval service did not decide before the deadline")
-            time.sleep(min(poll_interval, remaining))
-            status, payload = _call(opener, "GET", f"{endpoint}/v1/approval-requests/{request.request_id}",
-                                    token=token, body=None, deadline=deadline)
-            if status != 200 or payload is None:
-                raise TransportUnavailable(
-                    f"approval service answered the poll call with HTTP {status}")
-            decision = _decision_from(payload, request, require_provenance)
-        return decision
+        try:
+            return _decide(ctx, request)
+        except TransportUnavailable as exc:
+            # The host records only that the transport failed, not why.
+            logger.warning("External approval %s failed: %s", request.request_id, _log_safe(exc, 500))
+            raise
 
     return present
