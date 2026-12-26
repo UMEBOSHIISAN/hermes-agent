@@ -499,6 +499,23 @@ def test_unreadable_config_refuses_at_the_gate(config_home, monkeypatch):
     )
     result = _run_gate(session_key)
 
+    # With no readable config at all, the approvals.deny floor refuses
+    # first: neither the transport nor the guardian's APPROVE is consulted.
+    assert calls == []
+    assert result["approved"] is False
+    assert result.get("user_deny") is True
+    assert not result.get("smart_approved")
+
+
+def test_unreadable_transport_section_refuses_at_the_gate(config_home, monkeypatch):
+    # The file itself loads, so the deny floor passes; only the transport
+    # section cannot be read.
+    _write_config(config_home, "security:\n  approval:\n    - external-http\n")
+    calls, session_key = _gate_rig(
+        monkeypatch, lambda request: request.respond("once")
+    )
+    result = _run_gate(session_key)
+
     # The registered transport is never invoked, and the guardian's
     # APPROVE — which would have been final over a merely-unset section —
     # is refused as the configuration failure it is.
