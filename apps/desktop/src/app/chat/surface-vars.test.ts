@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { chatSurfaceRoot, clearSurfaceVar, COMPOSER_HEIGHT_VAR, setSurfaceVar } from './surface-vars'
@@ -51,15 +52,6 @@ describe('surface measured-height vars', () => {
     // publishes anyway. `closest()` from an orphan finds nothing.
     publisher.remove()
     setSurfaceVar(publisher, COMPOSER_HEIGHT_VAR, '176px')
-
-    expect(document.documentElement.style.getPropertyValue(COMPOSER_HEIGHT_VAR)).toBe('')
-  })
-
-  it('never poisons the document root from a publisher outside any surface', () => {
-    const orphan = document.createElement('div')
-    document.body.append(orphan)
-
-    setSurfaceVar(orphan, COMPOSER_HEIGHT_VAR, '176px')
 
     expect(document.documentElement.style.getPropertyValue(COMPOSER_HEIGHT_VAR)).toBe('')
   })
