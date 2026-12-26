@@ -64,7 +64,7 @@ export function OverlaySplitLayout({ children, className }: OverlaySplitLayoutPr
       className={cn(
         // Full-width single column when no OverlayNav is mounted (HADESK-265 Settings);
         // two columns on wide viewports when Classic/CommandCenter mounts [data-tour="overlay-nav"].
-        'grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)] min-[47.5rem]:has-[>[data-tour="overlay-nav"]]:grid-cols-[var(--portal-panel-width,13rem)_minmax(0,1fr)] overflow-hidden bg-transparent max-[47.5rem]:grid-rows-[auto_minmax(0,1fr)]',
+        'grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] min-[47.5rem]:has-[>[data-tour="overlay-nav"]]:grid-cols-[var(--portal-panel-width,13rem)_minmax(0,1fr)] overflow-hidden bg-transparent max-[47.5rem]:has-[>[data-slot="overlay-nav-bar"]]:grid-rows-[auto_minmax(0,1fr)]',
         className
       )}
       data-slot="overlay-split"
@@ -197,6 +197,10 @@ export interface OverlayNavGroup extends OverlayNavLink {
   /** Visual break before this group — a spacer on the rail, a separator in
    *  the dropdown. */
   gapBefore?: boolean
+  /** True when `onSelect` opens the group's own overview page rather than its
+   *  first child (e.g. Settings ▸ Plugins). Absent/false means `onSelect` lands
+   *  on `children[0]`, so clicking the group crumb from that child is a no-op. */
+  hasOverview?: boolean
 }
 
 // Data-driven pane nav: one model renders a persistent left rail on wide

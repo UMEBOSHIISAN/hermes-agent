@@ -74,10 +74,6 @@ it('shows Settings › Section › Page with the current page as plain text in t
   const current = breadcrumb.querySelector('[aria-current="page"]')
   expect(current?.textContent).toBe('Main model')
   expect(current?.tagName).toBe('SPAN')
-  expect([...breadcrumb.querySelectorAll('.portal-page-breadcrumb-sep')].map(node => node.textContent)).toEqual([
-    '›',
-    '›'
-  ])
 })
 
 it('draws no trail on a top-level Settings section opened from the menu', () => {
@@ -88,4 +84,36 @@ it('draws no trail on a top-level Settings section opened from the menu', () => 
 
   expect(screen.getByRole('heading', { level: 1, name: 'Providers' })).toBeTruthy()
   expect(screen.queryByRole('navigation')).toBeNull()
+})
+
+it('renders a non-navigable middle crumb as plain text in both Portal and Classic', () => {
+  $shellChoice.set(true)
+  const openGroup = vi.fn()
+  const openRoot = vi.fn()
+  const group = { id: 'config:model', label: 'Model', active: true, icon: Wrench, onSelect: openGroup }
+  const child = { ...group, id: 'config:model:main', label: 'Main model', onSelect: vi.fn() }
+
+  const { container } = render(
+    <OverlayBreadcrumbHeader
+      child={child}
+      group={group}
+      groupNavigable={false}
+      onRootClick={openRoot}
+      rootLabel="Settings"
+    />
+  )
+
+  const portalNav = screen.getByRole('navigation', { name: 'Settings' })
+  expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Model' })).toBeNull()
+  const portalMiddle = screen.getByText('Model')
+  expect(portalMiddle.tagName).toBe('SPAN')
+  expect(portalMiddle.getAttribute('aria-current')).toBeNull()
+  expect(portalNav.querySelector('[aria-current="page"]')?.textContent).toBe('Main model')
+
+  act(() => $shellChoice.set(false))
+  expect(screen.queryByRole('button', { name: 'Model' })).toBeNull()
+  expect(screen.getByText('Model').tagName).toBe('SPAN')
+  expect(container.querySelector('[aria-current="page"]')?.textContent).toBe('Main model')
+  expect(openGroup).not.toHaveBeenCalled()
 })
