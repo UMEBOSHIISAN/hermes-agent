@@ -28,6 +28,14 @@ _DRIBBLE_BYTES = 20
 _DRIBBLE_INTERVAL_SECONDS = 0.3
 _dribble_tick = threading.Event()
 
+# A well-formed provenance citation, as a service that issues citations
+# would attach to a decision it folded from its approval surface.
+_VALID_PROVENANCE = {
+    "kind": "surface_action",
+    "ref": "bridge-item-123",
+    "digest": "a" * 64,
+}
+
 
 class _ServiceState:
     def __init__(self):
@@ -36,6 +44,9 @@ class _ServiceState:
         self.authorizations = []
         self.get_counts = {}
         self.redirect_hits = 0
+        # Answers for the first polls, before the mode takes over: an HTTP
+        # status, "drop" (hang up unanswered) or "truncate" (half a body).
+        self.poll_faults = []
 
 
 def _make_handler(state):
@@ -91,7 +102,15 @@ def _make_handler(state):
                 body = {}
             state.posts.append(body)
             mode = state.mode
-            if mode == "immediate":
+            if mode == "immediate_provenance":
+                self._send_json(200, {
+                    "request_id": body.get("request_id"),
+                    "request_digest": body.get("request_digest"),
+                    "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": dict(_VALID_PROVENANCE),
+                })
+            elif mode == "immediate":
                 self._send_json(200, {
                     "request_id": body.get("request_id"),
                     "request_digest": body.get("request_digest"),
@@ -192,6 +211,18 @@ def _make_handler(state):
                 "request_id": request_id,
                 "request_digest": posted.get("request_digest"),
             }
+            if state.poll_faults:
+                fault = state.poll_faults.pop(0)
+                if isinstance(fault, int):
+                    self._send_empty(fault)
+                    return
+                self.close_connection = True
+                if fault == "truncate":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "500")
+                    self.end_headers()
+                    self.wfile.write(b'{"status": ')
+                return
             mode = state.mode
             if mode == "always_pending" or (
                 mode == "pending_then_approve" and count < 3
@@ -228,6 +259,52 @@ def _make_handler(state):
                     **base, "status": "decided", "choice": "deny",
                     "decided_by": "test-authority",
                 })
+            elif mode == "prov_ok":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": dict(_VALID_PROVENANCE),
+                })
+            elif mode == "prov_user_quote":
+                # A quote release reaches the transport as an ordinary
+                # decided payload; its citation kind is user_quote.
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "quote-release",
+                    "provenance": {"kind": "user_quote",
+                                   "ref": "utterance-42",
+                                   "digest": "b" * 64},
+                })
+            elif mode == "prov_bad_digest":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "rule", "ref": "rule-1",
+                                   "digest": "not-a-hex-digest"},
+                })
+            elif mode == "prov_bad_kind":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "hunch", "ref": "rule-1",
+                                   "digest": "c" * 64},
+                })
+            elif mode == "prov_empty_ref":
+                self._send_json(200, {
+                    **base, "status": "decided", "choice": "once",
+                    "decided_by": "test-authority",
+                    "provenance": {"kind": "rule", "ref": "",
+                                   "digest": "d" * 64},
+                })
+            elif mode == "pending_then_prov":
+                if count < 3:
+                    self._send_json(200, {**base, "status": "pending"})
+                else:
+                    self._send_json(200, {
+                        **base, "status": "decided", "choice": "once",
+                        "decided_by": "test-authority",
+                        "provenance": dict(_VALID_PROVENANCE),
+                    })
             elif mode == "dribble":
                 self._send_dribbled_json(200, {
                     **base, "status": "decided", "choice": "once",
@@ -315,6 +392,12 @@ def _token_settings(endpoint):
         "poll_interval_seconds": 0.05,
         "token_env": "EXTERNAL_APPROVAL_TOKEN",
     }
+
+
+def _prov_settings(endpoint):
+    settings = _settings(endpoint)
+    settings["require_provenance"] = True
+    return settings
 
 
 def test_transport_registers_through_real_discovery(service, plugin_home):
@@ -712,3 +795,294 @@ def test_dribbling_poll_response_fails_closed_and_recovers(service, plugin_home)
     )
     assert result.choice == "once"
     assert result.failure is None
+
+
+def test_provenance_required_missing_citation_fails_closed(service, plugin_home):
+    # P1: require_provenance on, and the service's decided body carries
+    # no citation at all — the decision must not reach the host.
+    state, endpoint = service
+    state.mode = "approve"  # decides without a provenance object
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_required_valid_citation_approves(service, plugin_home):
+    # P2, poll path: a well-formed citation passes shape validation.
+    state, endpoint = service
+    state.mode = "prov_ok"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+def test_provenance_required_immediate_decision_approves(service, plugin_home):
+    # P2, create path: an immediate decision carrying a citation is
+    # accepted without polling.
+    state, endpoint = service
+    state.mode = "immediate_provenance"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts == {}
+
+
+def test_provenance_malformed_digest_fails_closed(service, plugin_home):
+    # P3: the digest is not 64-char lowercase hex.
+    state, endpoint = service
+    state.mode = "prov_bad_digest"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_unknown_kind_fails_closed(service, plugin_home):
+    # P3: the citation kind is not one the protocol defines.
+    state, endpoint = service
+    state.mode = "prov_bad_kind"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_empty_ref_fails_closed(service, plugin_home):
+    # P3: the citation names no record.
+    state, endpoint = service
+    state.mode = "prov_empty_ref"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+
+
+def test_provenance_not_required_by_default(service, plugin_home):
+    # P4: the setting defaults off — a citation-less decision from a
+    # service that issues none keeps working exactly as before.
+    state, endpoint = service
+    state.mode = "approve"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+def test_provenance_pending_then_decided_with_citation(service, plugin_home):
+    # P5: pending answers carry no citation and none is demanded of
+    # them; the eventual decided answer carries it and is accepted.
+    state, endpoint = service
+    state.mode = "pending_then_prov"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    request = _request()
+    result = invoke_approval_transport(registered.present, request, timeout_seconds=5)
+    assert result.choice == "once"
+    assert result.failure is None
+    assert state.get_counts[request.request_id] >= 3
+
+
+def test_provenance_user_quote_citation_approves(service, plugin_home):
+    # The quote-release path: the endpoint folds a recorded-utterance
+    # release into an ordinary decided payload whose citation kind is
+    # user_quote; the transport's shape validation accepts it.
+    state, endpoint = service
+    state.mode = "prov_user_quote"
+    registered = _load_transport(plugin_home, _prov_settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
+def test_provenance_non_boolean_setting_fails_closed(service, plugin_home, value):
+    # A quoted "true" must not read as "off": the operator meant to demand
+    # citations, so an uncited approval must not get through — and no
+    # request leaves the host under a setting nobody can vouch for.
+    state, endpoint = service
+    state.mode = "approve"  # decides without a provenance object
+    settings = _settings(endpoint)
+    settings["require_provenance"] = value
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "deny"
+    assert result.failure is not None
+    assert state.posts == []
+
+
+def test_provenance_explicit_false_keeps_check_off(service, plugin_home):
+    state, endpoint = service
+    state.mode = "approve"
+    settings = _settings(endpoint)
+    settings["require_provenance"] = False
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(
+        registered.present, _request(), timeout_seconds=5
+    )
+    assert result.choice == "once"
+    assert result.failure is None
+
+
+@pytest.mark.parametrize("fault", [408, 429, 500, 502, 503, 504, "drop", "truncate"])
+def test_brief_outage_while_pending_does_not_lose_the_decision(service, plugin_home, fault):
+    state, endpoint = service
+    state.poll_faults = [fault, fault]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("once", None)
+    assert len(state.posts) == 1  # the create call is not repeated
+
+
+def test_human_deny_after_an_outage_is_still_a_deny(service, plugin_home):
+    state, endpoint = service
+    state.mode = "deny"
+    state.poll_faults = [503]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", None)
+
+
+@pytest.mark.parametrize("status", [204, 302, 400, 401, 403, 404, 501])
+def test_definite_poll_error_fails_at_once(service, plugin_home, status):
+    # The mode would approve on the next poll, so a denial proves there was none.
+    state, endpoint = service
+    state.poll_faults = [status]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert list(state.get_counts.values()) == [1]
+
+
+def test_wrong_answer_after_an_outage_is_rejected(service, plugin_home):
+    state, endpoint = service
+    state.mode = "wrong_digest"
+    state.poll_faults = [503]
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_outage_longer_than_the_limit_fails_closed(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503] * 1000
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0.3}
+    registered = _load_transport(plugin_home, settings)
+    started = time.monotonic()
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=30), timeout_seconds=30)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert time.monotonic() - started < 10
+    assert next(iter(state.get_counts.values())) > 1
+
+
+def test_outage_never_outlasts_the_request_deadline(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503] * 1000
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=1), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_zero_outage_seconds_fails_on_the_first_missed_poll(service, plugin_home):
+    state, endpoint = service
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert list(state.get_counts.values()) == [1]
+
+
+def test_answer_after_the_outage_limit_does_not_approve(service, plugin_home):
+    # The next poll would approve, but only after the limit has passed.
+    state, endpoint = service
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_interval_seconds": 0.5, "poll_outage_seconds": 0.2}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+
+
+def test_slow_answer_cannot_stretch_the_outage_limit(service, plugin_home):
+    # The recovery poll dribbles its approval for about 6 seconds.
+    state, endpoint = service
+    state.mode = "dribble"
+    state.poll_faults = [503]
+    settings = {**_settings(endpoint), "poll_outage_seconds": 0.5}
+    registered = _load_transport(plugin_home, settings)
+    started = time.monotonic()
+    result = invoke_approval_transport(
+        registered.present, _request(timeout_seconds=30), timeout_seconds=30)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("value", [-1, "30", True, float("nan"), float("inf")])
+def test_invalid_outage_seconds_fails_before_any_call(service, plugin_home, value):
+    state, endpoint = service
+    settings = {**_settings(endpoint), "poll_outage_seconds": value}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert state.posts == []
+
+
+@pytest.mark.parametrize("mode, kinds, choice", [
+    ("prov_ok", ["surface_action"], "once"),
+    ("prov_user_quote", ["surface_action"], "deny"),
+    ("prov_user_quote", ["surface_action", "user_quote"], "once"),
+    ("immediate_provenance", ["rule"], "deny"),
+])
+def test_provenance_kinds_limits_what_can_approve(service, plugin_home, mode, kinds, choice):
+    state, endpoint = service
+    state.mode = mode
+    settings = {**_prov_settings(endpoint), "provenance_kinds": kinds}
+    registered = _load_transport(plugin_home, settings)
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert result.choice == choice
+    assert result.failure == (None if choice == "once" else "error")
+
+
+@pytest.mark.parametrize("settings", [
+    {"require_provenance": True, "provenance_kinds": []},
+    {"require_provenance": True, "provenance_kinds": "surface_action"},
+    {"require_provenance": True, "provenance_kinds": ["surface-action"]},
+    {"provenance_kinds": ["surface_action"]},
+])
+def test_unusable_provenance_kinds_fails_before_any_call(service, plugin_home, settings):
+    state, endpoint = service
+    state.mode = "prov_ok"
+    registered = _load_transport(plugin_home, {**_settings(endpoint), **settings})
+    result = invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert (result.choice, result.failure) == ("deny", "error")
+    assert state.posts == []
+
+
+def test_failure_reason_is_logged(service, plugin_home, caplog):
+    state, endpoint = service
+    state.mode = "expired"
+    registered = _load_transport(plugin_home, _settings(endpoint))
+    with caplog.at_level("WARNING"):
+        invoke_approval_transport(registered.present, _request(), timeout_seconds=5)
+    assert "approval service expired the request" in caplog.text

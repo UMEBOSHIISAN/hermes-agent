@@ -18,6 +18,9 @@ plugins:
         endpoint: "https://approvals.example.invalid"   # base URL of your service
         token_env: EXTERNAL_APPROVAL_TOKEN              # secret holding the bearer token
         # poll_interval_seconds: 1                      # optional
+        # poll_outage_seconds: 30                       # optional, see Protocol
+        # require_provenance: true                      # optional, see Protocol
+        # provenance_kinds: [surface_action]            # optional, see Protocol
 
 security:
   approval:
@@ -79,17 +82,52 @@ GET {endpoint}/v1/approval-requests/{request_id}
 → { "request_id": "…", "request_digest": "…",
     "status": "pending" | "decided" | "expired",
     "choice": "once" | "session" | "always" | "deny",   // when decided
-    "decided_by": "<your authority's identity string>" } // when decided
+    "decided_by": "<your authority's identity string>", // when decided
+    "provenance": { "kind": "surface_action" | "rule" | "user_quote",
+                    "ref": "<cited record id>",
+                    "digest": "<sha256 hex of the cited record>" } }
+    // provenance: when decided and the service issues one
 ```
+
+A decided body may cite its basis as a `provenance` object: the
+approval-surface action that produced the decision (`surface_action`),
+a standing rule (`rule`), or a recorded user utterance that a quote
+release folded (`user_quote`) — in each case the `ref` of the cited
+record and that record's SHA-256 `digest`. With the plugin setting
+`require_provenance: true`, a decided payload without a well-formed
+citation fails the transport (and therefore denies): no citation, no
+approval. The setting must be an unquoted YAML boolean; any other value,
+such as the string `"true"`, fails the transport before any request is
+sent, rather than silently turning the check off. `provenance_kinds`
+narrows which kinds are accepted: with `[surface_action]`, a decision that
+rests on a standing rule or a quoted utterance fails the transport. It
+needs `require_provenance: true`, and an empty list or an unknown kind
+fails the transport too. The transport's check is shape-only — kind, non-empty ref,
+64-char lowercase hex digest. It holds no store and cannot verify a
+digest against the cited record; verifying the citation before folding
+the decision is the service's own duty. The citation's kind and ref
+(and the digest's first 12 chars) are written to the plugin's audit
+log alongside `decided_by`.
+
+Once a request is stored, a brief outage of the service (a restart, a
+dropped connection) does not end it. A poll that gets no complete answer,
+or HTTP 408, 429, 500, 502, 503 or 504, is repeated until the service has
+been out for `poll_outage_seconds` (default 30, never past the request's
+deadline); `0`, or a value no longer than the poll interval, fails on the
+first missed poll. This only helps if the
+service still knows the request after a restart: an unknown request (404)
+fails at once, like every other answer that is not valid. The create call
+is never repeated, so a service that is down when Hermes asks denies
+immediately.
 
 Every response body — including a `pending` one — must echo the request's
 `request_id` and `request_digest` exactly, and the transport accepts a
 decision only when `choice` is one of the request's `allowed_choices`. Any
-mismatch, malformed body, HTTP error, expiry or deadline overrun makes the
+mismatch, malformed body, other HTTP error, expiry or deadline overrun makes the
 transport fail; the host records a transport failure and denies (with the
 default `transport_fallback: deny`, no other surface ever sees the prompt).
 A service failure is never reported as a human "deny" — the audit trail
-keeps the two distinct. The configured origin is the only trusted one: the
+keeps the two distinct, and the plugin logs the reason for the failure. The configured origin is the only trusted one: the
 client refuses redirects, never routes a loopback endpoint through an
 environment proxy, and caps response bodies. `decided_by` is your
 authority's self-declared identity string (a user id, a queue name, a
